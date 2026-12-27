@@ -7,6 +7,8 @@ use axerrno::LinuxError;
 use axtask::current;
 use axtask::TaskExtRef;
 use axhal::paging::MappingFlags;
+use axhal::mem::PAGE_SIZE_4K;
+use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
 use arceos_posix_api as api;
 
 const SYS_IOCTL: usize = 29;
@@ -131,16 +133,57 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    if length == 0 {
+        return -LinuxError::EINVAL.code() as isize;
+    }
+    let prot = MmapProt::from_bits_retain(prot);
+    let flags = MmapFlags::from_bits_retain(flags);
+    let map_len = (length + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K * PAGE_SIZE_4K;
+
+    let curr = current();
+    let aspace = curr.task_ext().aspace.clone();
+    let mut aspace = aspace.lock();
+    let limit = VirtAddrRange::from_start_size(aspace.base(), aspace.size());
+    let start = if addr.is_null() {
+        match aspace.find_free_area(VirtAddr::from(0x1000_0000), map_len, limit) {
+            Some(vaddr) => vaddr,
+            None => return -LinuxError::ENOMEM.code() as isize,
+        }
+    } else {
+        VirtAddr::from(addr as usize).align_down_4k()
+    };
+    let map_flags: MappingFlags = prot.into();
+    // Map writable first so the kernel can populate file contents, then apply
+    // the permissions requested by the user application.
+    if let Err(e) = aspace.map_alloc(start, map_len, map_flags | MappingFlags::WRITE, true) {
+        ax_println!("sys_mmap map_alloc failed: {:?}", e);
+        return -LinuxError::ENOMEM.code() as isize;
+    }
+
+    // If a file backing is given, load its contents into the mapped pages so
+    // that the user app can read the file back from the returned address.
+    if !flags.contains(MmapFlags::MAP_ANONYMOUS) && fd >= 0 {
+        if offset > 0 {
+            api::sys_lseek(fd, offset as _, 0);
+        }
+        let ret = api::sys_read(fd, start.as_usize() as *mut c_void, length);
+        if ret < 0 {
+            return ret;
+        }
+    }
+    if let Err(e) = aspace.protect(start, map_len, map_flags) {
+        ax_println!("sys_mmap protect failed: {:?}", e);
+        return -LinuxError::EACCES.code() as isize;
+    }
+    start.as_usize() as isize
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {

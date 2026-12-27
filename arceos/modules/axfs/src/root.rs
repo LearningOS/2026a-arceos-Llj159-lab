@@ -133,13 +133,27 @@ impl VfsNodeOps for RootDirectory {
     }
 
     fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
-        self.lookup_mounted_fs(src_path, |fs, rest_path| {
-            if rest_path.is_empty() {
-                ax_err!(PermissionDenied) // cannot rename mount points
-            } else {
-                fs.root_dir().rename(rest_path, dst_path)
+        let src = src_path.trim_matches('/');
+        let dst = dst_path.trim_matches('/');
+        // Choose the mounted filesystem with the longest matching prefix for src.
+        let mut matched: Option<(usize, &str, &Arc<dyn VfsOps>)> = None;
+        for mp in &self.mounts {
+            let prefix = &mp.path[1..];
+            if src.starts_with(prefix) && prefix.len() > matched.map_or(0, |(n, _, _)| n) {
+                matched = Some((prefix.len(), prefix, &mp.fs));
             }
-        })
+        }
+        if let Some((len, prefix, fs)) = matched {
+            let rest_src = &src[len..];
+            if rest_src.is_empty() {
+                return ax_err!(PermissionDenied); // cannot rename mount points
+            }
+            let rest_dst = dst.strip_prefix(prefix).ok_or(AxError::InvalidInput)?;
+            // Both paths lie inside the same mounted filesystem; rename relative to its root.
+            fs.root_dir().rename(rest_src, rest_dst)
+        } else {
+            self.main_fs.root_dir().rename(src, dst)
+        }
     }
 }
 
